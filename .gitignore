@@ -1,0 +1,34 @@
+# macOS
+.DS_Store
+
+# python-окружения и тяжёлые веса
+**/venv/
+*.pt
+
+# регенерируемые промежуточные данные
+**/*.yuv
+yolo_qp/data/frames/
+yolo_qp/out/frames_annotated/
+yolo_qp/out/frames_tracked/
+
+# сборки x264 (объектники/бинарники можно собрать: ./configure && make)
+x264-qpmap/*.o
+x264-qpmap/*.d
+x264-qpmap/x264
+x264-qpmap/libx264.a
+x264-qpmap/config.mak
+x264-qpmap/config.h
+
+# результаты прогонов (тяжёлые видео, регенерируются пайплайном)
+yolo_qp/out/
+yolo_qp/data/*.mp4
+yolo_qp/data/tracks.jsonl
+yolo_qp/data/importance.json
+yolo_qp/data/frame_importance.json
+
+# прочее
+__pycache__/
+*.pyc
+qp_map_lab/c/x264_qpmap_perframe
+qp_map_lab/out/
+**/.venv/
