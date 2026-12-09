@@ -191,45 +191,30 @@ def class_stats(tracks_path, n_frames):
             for c, m in rows]
 
 
-SCENE_TYPES = ("dashcam driving", "street skateboarding", "traffic camera",
-               "pedestrian street scene", "people walking", "car review",
-               "indoor scene", "other")
-
-SCENE_HINTS = {
-    "dashcam driving": "cars dominate the frames (camera in a moving vehicle)",
-    "street skateboarding": "skateboards and people riding them",
-    "traffic camera": "static camera watching traffic",
-    "pedestrian street scene": "people on the street alongside vehicles",
-    "people walking": "people on foot dominate, few vehicles",
-    "car review": "a person inspects and shows a parked car (car stays in place)",
-    "indoor scene": "activity indoors",
-    "other": "none of the above",
-}
-
-
 def global_scene(model, tokenizer, tracks_path, w, h, n):
-    """Сцена решает LLM -- под FSM-маской SceneFsm: формат зафиксирован
-    намертво, scene_type -- выбор из закрытого списка. Вызывается
-    ОТДЕЛЬНОЙ моделью (обычно крупнее): 1B на этом тесте показал
-    несостоятельность (все видео называл одинаково)."""
+    """Сцена решает LLM СВОБОДНО: никаких категорий не задано --
+    модель сама придумывает метку scene_type. FSM (SceneFsm)
+    гарантирует только валидность JSON. Вызывается отдельной моделью
+    (крупнее): 1B на таких задачах выдумывал и ломал формат."""
     from json_fsm import SceneFsm
-    fsm = SceneFsm(tokenizer, SCENE_TYPES)
+    fsm = SceneFsm(tokenizer)
     top = summarize(tracks_path, w, h)[:6]
-    options = "\n".join(f"- {t}: {SCENE_HINTS[t]}" for t in SCENE_TYPES)
     user = (
         f"A video of {n} frames ({w}x{h}).\n"
         "Class screen time (frames where each class is detected):\n"
         + "\n".join(class_stats(tracks_path, n)) + "\n\n"
         "Main objects (size, position, movement):\n"
         + track_lines(top) + "\n\n"
-        "Pick the scene_type whose description matches the class screen "
-        "time and the main objects above. Options:\n" + options + "\n\n"
+        "What is this video about? Invent a short scene_type label "
+        "yourself (a few words, e.g. what kind of footage this is) and "
+        "fill the summary with ONE short sentence naming the main "
+        "classes and their share.\n\n"
         "Respond exactly in this format and stop:\n"
         '{"summary": "The video mostly shows <classes and shares>.", '
-        '"scene_type": "<option name>"}')
+        '"scene_type": "<your own short label>"}')
     obj = ask_json(model, tokenizer, user, max_tokens=200, fsm=fsm)
     if not (isinstance(obj, dict) and "summary" in obj
-            and obj.get("scene_type") in SCENE_TYPES):
+            and obj.get("scene_type")):
         raise SystemExit(f"LLM не описала сцену: {obj!r}")
     return obj
 

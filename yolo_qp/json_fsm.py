@@ -355,16 +355,19 @@ class BatchFsm(FsmCore):
 
 
 class SceneFsm(FsmCore):
-    """Сцена: {"summary":"<любой текст без кавычек>",
-    "scene_type":"<метка из списка>"} -- LLM решает, но не может
-    ни сломать формат, ни выдумать метку вне списка."""
+    """Сцена: {"summary":"<любой текст>","scene_type":"<любая метка>"}
+    -- обе строки свободные, LLM сама придумывает метку; FSM
+    гарантирует только валидность JSON."""
 
-    def __init__(self, tokenizer, scene_types):
+    def __init__(self, tokenizer):
         steps = [("lit", '{"summary":"'),
                  ("str", ""),
                  # запятая сразу: закрывающую кавычку summary излучил
                  # str-шаг; лишняя кавычка здесь ломала JSON ("..."",")
                  ("lit", ',"scene_type":"'),
-                 ("enum", tuple(scene_types)),
-                 ("lit", '"}')]
+                 ("str", ""),
+                 # только скобка: закрывающую кавычку scene_type излучил
+                 # str-шаг (в enum-версии кавычка была нужна -- там её
+                 # давал литерал)
+                 ("lit", '}')]
         super().__init__(steps, tokenizer, max_obj=0)
