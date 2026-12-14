@@ -18,6 +18,7 @@ LLM-semantic ПОФРЕМЕННО: (1) глобальный разбор YOLO в
         [--batch 20] [--chunk 120] [--frames N] [--max-obj 3] \
         [--tracks data/tracks.jsonl] [--out data/importance.json]
 """
+import subprocess
 import argparse
 import json
 import re
@@ -325,6 +326,44 @@ def mark_batch(model, tokenizer, frames, batch, scene, max_obj, recent=None):
     return res, dropped
 
 
+def scene_via_api(tracks_path, w, h, n):
+    """Сцена через OpenCode API: DeepSeek V4.1 Flash Free. Большие
+    модели читают статистику YOLO лучше локальных (скейт опознают,
+    ограничения данных честно называют); один вызов на видео, $0."""
+    top = summarize(tracks_path, w, h)[:6]
+    prompt = (
+        "You are given YOLO object-detection statistics for one video.\n"
+        f"Video: {n} frames ({w}x{h}).\n"
+        "Class screen time (frames where each class is detected):\n"
+        + "\n".join(class_stats(tracks_path, n)) + "\n\n"
+        "Main objects (size, position):\n" + track_lines(top) + "\n\n"
+        "What is this video about? Respond with ONLY a JSON document, "
+        "no markdown fences, no explanations, exactly this schema:\n"
+        '{"summary": string, "scene_type": string}\n'
+        '"summary": one sentence naming the main classes and their '
+        "share. \"scene_type\": a short scene label you invent "
+        "(2-5 words).")
+    out = subprocess.run(
+        ["opencode", "run", "--model",
+         "opencode/deepseek-v4.1-flash-free", "--format", "json", prompt],
+        capture_output=True, text=True, timeout=300)
+    texts = []
+    for line in out.stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        part = ev.get("part") or {}
+        if ev.get("type") == "text" and part.get("text"):
+            texts.append(part["text"])
+    raw = "".join(texts).strip()
+    obj = extract_json(raw)
+    if not (isinstance(obj, dict) and "summary" in obj
+            and obj.get("scene_type")):
+        raise SystemExit(f"API не описала сцену: {raw[:200]!r}")
+    return obj
+
+
 # --------------------------------------------------------------- main -----
 
 def main():
@@ -334,10 +373,6 @@ def main():
     ap.add_argument("--tracks", default="data/tracks.jsonl")
     ap.add_argument("--out", default="data/importance.json")
     ap.add_argument("--model", default=MODEL)
-    ap.add_argument("--scene-model",
-                    default="mlx-community/Llama-3.2-3B-Instruct-4bit",
-                    help="модель суждения о сцене (крупнее -- лучше) "
-                         "[Llama-3.2-3B-4bit]")
     ap.add_argument("--w", type=int, default=480)
     ap.add_argument("--h", type=int, default=680)
     ap.add_argument("--frames", type=int, default=0,
@@ -365,22 +400,15 @@ def main():
     n_boxes = sum(len(v) for v in frames.values())
     print(f"кадров с детекциями: {len(frames)} из {n}, боксов: {n_boxes}")
 
-    t0 = time.perf_counter()
-    print(f"модель сцены: {a.scene_model}")
-    model_s, tok_s = load(a.scene_model)
-    print(f"[загружена за {time.perf_counter() - t0:.1f} с]")
-
-    print("\nступень 1: LLM решает, что за видео (FSM-маска)...")
-    scene = global_scene(model_s, tok_s, a.tracks, a.w, a.h, n)
+    print("\nступень 1: сцена через DeepSeek API (opencode, бесплатно)...")
+    scene = scene_via_api(a.tracks, a.w, a.h, n)
     print(f"  сцена: {scene['scene_type']}")
     print(f"  {scene['summary']}")
-    del model_s                 # память -- под модель разметки
-    import mlx.core as _mx
-    _mx.clear_cache()
 
+    t0 = time.perf_counter()
     print(f"\nмодель разметки: {a.model}")
     model, tokenizer = load(a.model)
-    print(f"[загружена]")
+    print(f"[загружена за {time.perf_counter() - t0:.1f} с]")
 
     print(f"\nступень 2: пофрейменная разметка (батчи по {a.batch})...")
     todo = sorted(frames)
