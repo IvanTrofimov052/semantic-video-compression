@@ -11,13 +11,8 @@ yolo_qp/data/frames/
 yolo_qp/out/frames_annotated/
 yolo_qp/out/frames_tracked/
 
-# сборки x264 (объектники/бинарники можно собрать: ./configure && make)
-x264-qpmap/*.o
-x264-qpmap/*.d
-x264-qpmap/x264
-x264-qpmap/libx264.a
-x264-qpmap/config.mak
-x264-qpmap/config.h
+# локальная копия x264, исходный патч в qp_map_lab/x264-qpmap.patch
+/x264-qpmap/
 
 # результаты прогонов (тяжёлые видео, регенерируются пайплайном)
 yolo_qp/out/

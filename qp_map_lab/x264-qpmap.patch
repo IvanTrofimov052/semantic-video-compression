@@ -1,0 +1,246 @@
+diff --git a/common/frame.c b/common/frame.c
+index 7f19e1b..10ff087 100644
+--- a/common/frame.c
++++ b/common/frame.c
+@@ -219,6 +219,7 @@ static x264_frame_t *frame_new( x264_t *h, int b_fdec )
+                 for( int i = 0; i <= h->param.i_bframe+1; i++ )
+                     PREALLOC( frame->lowres_costs[j][i], i_mb_count * sizeof(uint16_t) );
+         }
++        PREALLOC( frame->qp_map, i_mb_count * sizeof(uint8_t) ); /* PATCH(x264-qpmap) */
+         if( h->param.rc.i_aq_mode )
+         {
+             PREALLOC( frame->f_qp_offset, i_mb_count * sizeof(float) );
+diff --git a/common/frame.h b/common/frame.h
+index c66bcc5..2e7179f 100644
+--- a/common/frame.h
++++ b/common/frame.h
+@@ -131,6 +131,10 @@ typedef struct x264_frame
+     float   *f_row_qscale;
+     float   *f_qp_offset;
+     float   *f_qp_offset_aq;
++    /* PATCH(x264-qpmap): absolute QP heat map, one QP per macroblock,
++     * copied from pic_in->prop.qp_map when the user supplies one. */
++    uint8_t *qp_map;
++    int     b_qp_map;
+     int     b_intra_calculated;
+     uint16_t *i_intra_cost;
+     uint16_t *i_propagate_cost;
+diff --git a/encoder/analyse.c b/encoder/analyse.c
+index adb63e1..49f670d 100644
+--- a/encoder/analyse.c
++++ b/encoder/analyse.c
+@@ -187,7 +187,12 @@ int x264_analyse_init_costs( x264_t *h )
+     for( int i = 1; i <= 2*4*mv_range; i++ )
+         logs[i] = log2f( i+1 ) * 2.0f + 1.718f;
+ 
+-    for( int qp = X264_MIN( h->param.rc.i_qp_min, QP_MAX_SPEC ); qp <= h->param.rc.i_qp_max; qp++ )
++    /* PATCH(x264-qpmap): precompute cost tables for the full QP range
++     * instead of just rc.i_qp_min..i_qp_max, so that an absolute QP heat map
++     * (--qpmap / x264_picture_t.prop.qp_map) can use any QP. This runs once
++     * on the master context, before worker threads are forked off, so every
++     * thread copy inherits the same tables. */
++    for( int qp = 0; qp <= QP_MAX_SPEC; qp++ )
+         if( init_costs( h, logs, qp ) )
+             goto fail;
+ 
+@@ -2922,8 +2927,9 @@ void x264_macroblock_analyse( x264_t *h )
+ 
+     h->mb.i_qp = x264_ratecontrol_mb_qp( h );
+     /* If the QP of this MB is within 1 of the previous MB, code the same QP as the previous MB,
+-     * to lower the bit cost of the qp_delta.  Don't do this if QPRD is enabled. */
+-    if( h->param.rc.i_aq_mode && h->param.analyse.i_subpel_refine < 10 )
++     * to lower the bit cost of the qp_delta.  Don't do this if QPRD is enabled.
++     * PATCH(x264-qpmap): never snap when an absolute QP map is active. */
++    if( !h->fenc->b_qp_map && h->param.rc.i_aq_mode && h->param.analyse.i_subpel_refine < 10 )
+         h->mb.i_qp = abs(h->mb.i_qp - h->mb.i_last_qp) == 1 ? h->mb.i_last_qp : h->mb.i_qp;
+ 
+     if( h->param.analyse.b_mb_info )
+diff --git a/encoder/encoder.c b/encoder/encoder.c
+index 20e620a..79de61c 100644
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -3408,6 +3408,11 @@ int     x264_encoder_encode( x264_t *h,
+                 fenc->i_pic_struct = PIC_STRUCT_PROGRESSIVE;
+         }
+ 
++        /* PATCH(x264-qpmap): copy the user's absolute QP heat map, if any. */
++        fenc->b_qp_map = pic_in->prop.qp_map != NULL;
++        if( fenc->b_qp_map )
++            memcpy( fenc->qp_map, pic_in->prop.qp_map, h->mb.i_mb_count );
++
+         if( h->param.rc.b_mb_tree && h->param.rc.b_stat_read )
+         {
+             if( x264_macroblock_tree_read( h, fenc, pic_in->prop.quant_offsets ) )
+diff --git a/encoder/ratecontrol.c b/encoder/ratecontrol.c
+index a42305c..0ea428d 100644
+--- a/encoder/ratecontrol.c
++++ b/encoder/ratecontrol.c
+@@ -1754,6 +1754,18 @@ int x264_ratecontrol_qp( x264_t *h )
+ int x264_ratecontrol_mb_qp( x264_t *h )
+ {
+     x264_emms();
++    /* PATCH(x264-qpmap): if the user supplied an absolute QP heat map for this
++     * picture, return the map's QP for the current macroblock, overriding the
++     * rate control. The QP is clamped against the last coded QP so that
++     * mb_qp_delta stays within the H.264 conformance range
++     * [-(26 + QpBdOffsetY/2), 25 + QpBdOffsetY/2]. */
++    if( h->fenc && h->fenc->b_qp_map )
++    {
++        int map_qp = x264_clip3( h->fenc->qp_map[h->mb.i_mb_xy], 0, QP_MAX_SPEC );
++        return x264_clip3( map_qp,
++                           h->mb.i_last_qp - (26 + QP_BD_OFFSET/2),
++                           h->mb.i_last_qp + (25 + QP_BD_OFFSET/2) );
++    }
+     float qp = h->rc->qpm;
+     if( h->param.rc.i_aq_mode )
+     {
+diff --git a/x264.c b/x264.c
+index 8158315..e63ebbf 100644
+--- a/x264.c
++++ b/x264.c
+@@ -132,6 +132,9 @@ typedef struct {
+     hnd_t hin;
+     hnd_t hout;
+     FILE *qpfile;
++    char *qpmap_path;   /* PATCH(x264-qpmap): --qpmap file */
++    uint8_t *qpmap_data;
++    int qpmap_mbw, qpmap_mbh;
+     FILE *tcfile_out;
+     double timebase_convert_multiplier;
+     int i_pulldown;
+@@ -735,6 +738,8 @@ static void help( x264_param_t *defaults, int longhelp )
+     H1( "  -q, --qp <integer>          Force constant QP (0-%d, 0=lossless)\n", QP_MAX );
+     H0( "  -B, --bitrate <integer>     Set bitrate (kbit/s)\n" );
+     H0( "      --crf <float>           Quality-based VBR (%d-51) [%.1f]\n", 51 - QP_MAX_SPEC, defaults->rc.f_rf_constant );
++    H0( "      --qpmap <string>        Absolute QP heat map: one QP per 16x16 MB;\n"
++        "                                  file of \"cols rows\" + QPs, row-major [off]\n" );
+     H1( "      --rc-lookahead <integer> Number of frames for frametype lookahead [%d]\n", defaults->rc.i_lookahead );
+     H0( "      --vbv-maxrate <integer> Max local bitrate (kbit/s) [%d]\n", defaults->rc.i_vbv_max_bitrate );
+     H0( "      --vbv-bufsize <integer> Set size of the VBV buffer (kbit) [%d]\n", defaults->rc.i_vbv_buffer_size );
+@@ -981,6 +986,7 @@ typedef enum
+     OPT_FRAMES = 256,
+     OPT_SEEK,
+     OPT_QPFILE,
++    OPT_QPMAP,
+     OPT_THREAD_INPUT,
+     OPT_QUIET,
+     OPT_NOPROGRESS,
+@@ -1116,6 +1122,7 @@ static struct option long_options[] =
+     { "cplxblur",             required_argument, NULL, 0 },
+     { "zones",                required_argument, NULL, 0 },
+     { "qpfile",               required_argument, NULL, OPT_QPFILE },
++    { "qpmap",                required_argument, NULL, OPT_QPMAP },
+     { "threads",              required_argument, NULL, 0 },
+     { "lookahead-threads",    required_argument, NULL, 0 },
+     { "sliced-threads",       no_argument,       NULL, 0 },
+@@ -1387,6 +1394,49 @@ static int parse_enum_value( const char *arg, const char * const *names, int *ds
+     return -1;
+ }
+ 
++/* PATCH(x264-qpmap): load an absolute QP heat map ("cols rows" + cols*rows
++ * integer QPs in [0..51], row-major, one per 16x16 macroblock). */
++static int load_qpmap( cli_opt_t *opt, x264_param_t *param )
++{
++    FILE *f = x264_fopen( opt->qpmap_path, "rb" );
++    if( !f )
++    {
++        x264_cli_log( "x264", X264_LOG_ERROR, "can't open qpmap file `%s'\n", opt->qpmap_path );
++        return -1;
++    }
++    int mbw = (param->i_width + 15) >> 4;
++    int mbh = (param->i_height + 15) >> 4;
++    int cols = 0, rows = 0;
++    if( fscanf( f, "%d %d", &cols, &rows ) != 2 || cols != mbw || rows != mbh )
++    {
++        x264_cli_log( "x264", X264_LOG_ERROR, "qpmap `%s': expected %dx%d macroblocks for %dx%d video, got %dx%d\n",
++                      opt->qpmap_path, mbw, mbh, param->i_width, param->i_height, cols, rows );
++        fclose( f );
++        return -1;
++    }
++    opt->qpmap_data = malloc( mbw * mbh );
++    for( int i = 0; i < mbw * mbh; i++ )
++    {
++        int qp;
++        if( fscanf( f, "%d", &qp ) != 1 || qp < 0 || qp > 51 )
++        {
++            x264_cli_log( "x264", X264_LOG_ERROR, "qpmap `%s': bad QP value at index %d (want 0..51)\n",
++                          opt->qpmap_path, i );
++            free( opt->qpmap_data );
++            opt->qpmap_data = NULL;
++            fclose( f );
++            return -1;
++        }
++        opt->qpmap_data[i] = qp;
++    }
++    fclose( f );
++    opt->qpmap_mbw = mbw;
++    opt->qpmap_mbh = mbh;
++    x264_cli_log( "x264", X264_LOG_INFO, "qpmap `%s': %dx%d macroblocks, absolute QP per MB\n",
++                  opt->qpmap_path, mbw, mbh );
++    return 0;
++}
++
+ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
+ {
+     char *input_filename = NULL;
+@@ -1492,6 +1542,9 @@ static int parse( int argc, char **argv, x264_param_t *param, cli_opt_t *opt )
+                     return -1;
+                 }
+                 break;
++            case OPT_QPMAP: /* PATCH(x264-qpmap) */
++                opt->qpmap_path = optarg;
++                break;
+             case OPT_THREAD_INPUT:
+                 b_thread_input = 1;
+                 break;
+@@ -1747,6 +1800,10 @@ generic_option:
+     if( init_vid_filters( vid_filters, &opt->hin, &info, param, output_csp ) )
+         return -1;
+ 
++    /* PATCH(x264-qpmap): the final resolution is known now, load the QP map. */
++    if( opt->qpmap_path && load_qpmap( opt, param ) )
++        return -1;
++
+     /* set param flags from the post-filtered video */
+     param->b_vfr_input = info.vfr;
+     param->i_fps_num = info.fps_num;
+@@ -2024,6 +2081,9 @@ static int encode( x264_param_t *param, cli_opt_t *opt )
+         if( opt->qpfile )
+             parse_qpfile( opt, &pic, i_frame + opt->i_seek );
+ 
++        if( opt->qpmap_data ) /* PATCH(x264-qpmap): absolute QP per MB */
++            pic.prop.qp_map = opt->qpmap_data;
++
+         prev_dts = last_dts;
+         i_frame_size = encode_frame( h, opt->hout, &pic, &last_dts );
+         if( i_frame_size < 0 )
+diff --git a/x264.h b/x264.h
+index b3223cd..b3cccb1 100644
+--- a/x264.h
++++ b/x264.h
+@@ -45,7 +45,7 @@ extern "C" {
+ 
+ #include "x264_config.h"
+ 
+-#define X264_BUILD 165
++#define X264_BUILD 166
+ 
+ #ifdef _WIN32
+ #   define X264_DLL_IMPORT __declspec(dllimport)
+@@ -827,6 +827,16 @@ typedef struct x264_image_properties_t
+      *     Useful if one wants to use a different quant_offset array for each frame. */
+     void (*quant_offsets_free)( void* );
+ 
++    /* In: optional array of ABSOLUTE QPs, one per 16x16 macroblock, row-major.
++     *     If non-NULL, every macroblock of this picture is coded with exactly
++     *     this QP (clamped to the conformance limits of mb_qp_delta and to
++     *     [0..51]), overriding the rate control's per-MB decisions. AQ and
++     *     mb-tree per-MB adjustments are ignored for such pictures. The array
++     *     is copied inside x264_encoder_encode(), so it may be reused or
++     *     freed once the call returns.
++     *     Patched-in extension: see README-QPMAP.md. */
++    uint8_t *qp_map;
++
+     /* In: optional array of flags for each macroblock.
+      *     Allows specifying additional information for the encoder such as which macroblocks
+      *     remain unchanged.  Usable flags are listed below.

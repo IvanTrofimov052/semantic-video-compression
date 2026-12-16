@@ -29,7 +29,6 @@ import numpy as np
 from PIL import Image, ImageOps
 
 BS = 16   # размер блока QP-карты (макроблок x264)
-N_FRAMES = 0                       # 0 = авто по числу кадров в data/frames
 TRACKS = Path("data/tracks.jsonl")
 
 
@@ -101,8 +100,10 @@ def main():
                          "вокруг объектов градиент с этим шагом [5]")
     ap.add_argument("--smooth", type=float, default=0.4,
                     help="временнóе сглаживание QP (0 = выкл, 0.4 = инерция ~3-4 кадра)")
-    ap.add_argument("--frames", type=int, default=N_FRAMES,
-                    help="0 = авто по числу кадров в data/frames")
+    ap.add_argument("--frames", type=int, default=0,
+                    help="0 = последний номер кадра в треках")
+    ap.add_argument("--tracks", type=Path, default=TRACKS,
+                    help="JSONL с треками YOLO")
     ap.add_argument("--w", type=int, default=640,
                     help="ширина кадра (нативная, от encode_semantic.sh) [640]")
     ap.add_argument("--h", type=int, default=480,
@@ -116,9 +117,13 @@ def main():
     a = ap.parse_args()
 
     if a.frames <= 0:
-        a.frames = len(list(Path("data/frames").glob("frame_*.jpg")))
+        # авто: из tracks.jsonl (максимальный номер кадра) -- data/frames
+        # бывает вычищен между прогонами
+        with a.tracks.open(encoding="utf-8") as tracks:
+            a.frames = max((int(json.loads(line)["frame"]) for line in tracks),
+                           default=0)
         if not a.frames:
-            print("ERROR: нет кадров в data/frames (и --frames не задан)",
+            print(f"ERROR: нет кадров в {a.tracks} (и --frames не задан)",
                   file=sys.stderr)
             return 1
 
@@ -142,7 +147,7 @@ def main():
     grids = np.full((a.frames, by, bx), a.bg, dtype=np.uint8)
     obj_mask = np.zeros((a.frames, by, bx), dtype=bool)
     n_boxes = 0
-    for line in TRACKS.open(encoding="utf-8"):
+    for line in a.tracks.open(encoding="utf-8"):
         r = json.loads(line)
         if important is not None and int(r["id"]) not in important:
             continue   # неважный трек (по выбору LLM) -- остаётся фоном
@@ -150,7 +155,6 @@ def main():
             ok = imp_frames.get(int(r["frame"]))
             if ok is None or int(r["id"]) not in ok:
                 continue   # в ЭТОМ кадре объект не выбран -- фон
-        r = json.loads(line)
         f = r["frame"] - 1
         if f < 0 or f >= a.frames:
             continue
@@ -188,16 +192,16 @@ def main():
         grids = clip_qp_step(grids, a.max_step)
 
     out = Path(a.out)
-    out.parent.mkdir(exist_ok=True)
-    with out.open("wb") as f:
-        f.write(np.array([a.frames, bx, by], dtype=np.int32).tobytes())
-        f.write(grids.tobytes())
+    out.parent.mkdir(parents=True, exist_ok=True)
     # бинарная маска объектных блоков ДО сглаживания -- для честных метрик
     # имя производное от карты: maps.bin -> maps_objmask.bin (чтобы варианты
     # "все объекты" и "выбор LLM" друг друга не затирали)
-    with (out.parent / f"{out.stem}_objmask.bin").open("wb") as f:
-        f.write(np.array([a.frames, bx, by], dtype=np.int32).tobytes())
-        f.write(obj_mask.astype(np.uint8).tobytes())
+    mask_path = out.with_name(f"{out.stem}_objmask.bin")
+    header = np.array([a.frames, bx, by], dtype=np.int32).tobytes()
+    for path, data in ((out, grids), (mask_path, obj_mask.astype(np.uint8))):
+        with path.open("wb") as f:
+            f.write(header)
+            data.tofile(f)
 
     obj_mask = grids < a.bg
     mean_qp = float(grids.mean())
@@ -206,15 +210,23 @@ def main():
     # превью карты одного кадра + тепловой ряд по видео (для быстрой оценки)
     pno = min(a.preview, a.frames)   # превью-кадр не дальше конца видео
     prev = colorize(1 - obj_mask[pno - 1].astype(float))
-    prev.resize((bx * BS, by * BS), Image.NEAREST).save(
-        str(out.parent / f"{out.stem}_qp_map_frame{pno:05d}.png"))
+    preview_path = out.with_name(f"{out.stem}_qp_map_frame{pno:05d}.png")
+    prev.resize((bx * BS, by * BS), Image.NEAREST).save(preview_path)
 
-    print(f"карты:   {a.frames} кадров, сетка {bx}x{by}, -> {out}")
-    print(f"боксов:  {n_boxes} (из tracks.jsonl)")
+    print(f"Вход карты — {a.tracks}, {a.importance or 'все треки'}, "
+          f"учтено боксов: {n_boxes}")
+    print(f"Выход — {out}, {a.frames} кадров, сетка {bx}x{by}, "
+          f"QP {grids.min()}..{grids.max()}")
+    print(f"Маска объектов — {mask_path}, превью — {preview_path}")
+    preview_grid = grids[pno - 1]
+    row, col = np.unravel_index(preview_grid.argmin(), preview_grid.shape)
+    top, left = max(0, row - 1), max(0, col - 3)
+    print(f"Фрагмент карты кадра {pno} с блока (x={left}, y={top}) — "
+          f"{preview_grid[top:top + 3, left:left + 8].tolist()}")
     print(f"блоки резче фона (ядро+градиент): {obj_share:.1f}% всех блоков")
     print(f"средний QP: {mean_qp:.2f} (фон {a.bg}, объекты conf-based "
           f"{a.obj}..{a.obj_soft})")
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

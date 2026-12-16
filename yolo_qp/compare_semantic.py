@@ -35,6 +35,8 @@ if os.path.exists(f"{QPOUT}/yolo_all.264"):
     STREAMS["yolo (conf ROI / bg 45)"] = f"{QPOUT}/yolo_all.264"
 if os.path.exists(f"{QPOUT}/semantic.264"):
     STREAMS[f"semantic ({SEM_LABEL} / smooth)"] = f"{QPOUT}/semantic.264"
+if os.path.exists(f"{QPOUT}/semantic_ds.264"):
+    STREAMS["semantic (DeepSeek API)"] = f"{QPOUT}/semantic_ds.264"
 # общий регион "объекты" для всех потоков -- маска всех YOLO-объектов
 # (новые каталоги: maps_yolo_objmask.bin, старые: objmask.bin)
 OBJMASK = (f"{QPOUT}/maps_yolo_objmask.bin"
@@ -79,44 +81,40 @@ def ref_pipe():
     vf = src_filter()
     if vf:
         cmd += ["-vf", vf]
-    cmd += ["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
+    cmd += ["-fps_mode", "passthrough", "-pix_fmt", "yuv420p",
+            "-f", "rawvideo", "-"]
     return subprocess.Popen(cmd, stdout=subprocess.PIPE)
 
 
 def stream_metrics(stream, masks, n):
-    p = subprocess.Popen(
-        ["ffmpeg", "-loglevel", "error", "-f", "h264", "-r", "24",
-         "-i", stream, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
-        stdout=subprocess.PIPE)
-    rp = ref_pipe()        # эталон тем же способом -- из исходника пайпом
-    fsz = FY + FY // 2     # полный yuv420p-кадр: Y + U + V
-    sse = {"all": 0.0, "obj": 0.0, "bg": 0.0}
-    cnt = {"all": 0, "obj": 0, "bg": 0}
-    vis_frame_y = None
-    for i in range(n):
-        raw = p.stdout.read(fsz)
-        ref_raw = rp.stdout.read(fsz)
-        if len(raw) != fsz or len(ref_raw) != fsz:
-            raise RuntimeError(f"короткий кадр {i} из {stream}")
-        dec = np.frombuffer(raw[:FY], dtype=np.uint8).astype(
-            np.float64).reshape(H, W)
-        ref = np.frombuffer(ref_raw[:FY], dtype=np.uint8).astype(
-            np.float64).reshape(H, W)
-        err = (dec - ref) ** 2
-        m = pixel_mask(masks[i] > 0)
-        sse["all"] += err.sum(); cnt["all"] += FY
-        sse["obj"] += err[m].sum(); cnt["obj"] += int(m.sum())
-        sse["bg"] += err[~m].sum(); cnt["bg"] += int(FY - m.sum())
-        if i == VIS_FRAME - 1:
-            vis_frame_y = dec.copy()
-    p.stdout.close()  # все байты вычитаны; иначе wait() может зависнуть
-    p.wait()
-    rp.stdout.close()
-    rp.wait()
-    return sse, cnt, vis_frame_y
+    command = ["ffmpeg", "-loglevel", "error", "-f", "h264", "-r", "24",
+               "-i", stream, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
+    frame_size = FY + FY // 2  # Y + U + V, метрика считается только по Y
+    sse = dict.fromkeys(("all", "obj", "bg"), 0.0)
+    cnt = dict.fromkeys(sse, 0)
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as encoded, ref_pipe() as ref:
+        for i in range(n):
+            raw = encoded.stdout.read(frame_size)
+            ref_raw = ref.stdout.read(frame_size)
+            if len(raw) != frame_size or len(ref_raw) != frame_size:
+                raise RuntimeError(f"не удалось прочитать кадр {i + 1} для {stream}")
+            decoded_y = np.frombuffer(raw[:FY], dtype=np.uint8).astype(np.float64)
+            reference_y = np.frombuffer(ref_raw[:FY], dtype=np.uint8)
+            err = ((decoded_y - reference_y) ** 2).reshape(H, W)
+            mask = pixel_mask(masks[i] > 0)
+            object_pixels = int(mask.sum())
+            sse["all"] += err.sum()
+            sse["obj"] += err[mask].sum()
+            sse["bg"] += err[~mask].sum()
+            cnt["all"] += FY
+            cnt["obj"] += object_pixels
+            cnt["bg"] += FY - object_pixels
+    return sse, cnt
 
 
 def psnr(sse, n):
+    if n == 0:
+        return float("nan")
     mse = sse / n
     return float("inf") if mse == 0 else 10.0 * np.log10(255.0 ** 2 / mse)
 
@@ -140,11 +138,10 @@ def main():
 
     results = {}
     for name, stream in STREAMS.items():
-        sse, cnt, _ = stream_metrics(stream, masks, n)
+        sse, cnt = stream_metrics(stream, masks, n)
         results[name] = {
             "stream": stream,
-            "size": int(subprocess.run(["stat", "-f", "%z", stream],
-                        capture_output=True, text=True).stdout),
+            "size": Path(stream).stat().st_size,
             "all": psnr(sse["all"], cnt["all"]),
             "obj": psnr(sse["obj"], cnt["obj"]),
             "bg": psnr(sse["bg"], cnt["bg"]),
@@ -170,19 +167,23 @@ def main():
               f"объекты {d['obj']:+.2f}, фон {d['bg']:+.2f} dB, "
               f"размер {(r['size'] / base['size'] - 1) * 100:+.1f}%")
 
-    # --- картинка-сравнение на одном кадре ---
-    bboxes = []
-    for line in open("data/tracks.jsonl", encoding="utf-8"):
-        r = json.loads(line)
-        if r["frame"] == VIS_FRAME:
-            bboxes.append(r)
-    bboxes.sort(key=lambda r: -r["conf"])
+    build_comparison(min(VIS_FRAME, n))
+
+
+def build_comparison(frame_no):
+    tracks = Path(QPOUT, "tracks.jsonl")
+    if not tracks.exists():
+        tracks = Path("data/tracks.jsonl")
+    with tracks.open(encoding="utf-8") as track_file:
+        records = (json.loads(line) for line in track_file)
+        best_box = max((r for r in records if r["frame"] == frame_no),
+                       key=lambda r: r["conf"], default=None)
     crops = []
     for tag, stream in STREAMS.items():
-        png = grab_png(stream, VIS_FRAME)
+        png = grab_png(stream, frame_no)
         im = Image.open(png).convert("RGB")
-        if bboxes:
-            x1, y1, x2, y2 = (int(v) for v in bboxes[0]["bbox"])
+        if best_box is not None:
+            x1, y1, x2, y2 = (int(v) for v in best_box["bbox"])
             pad = 40
             box = (max(0, x1 - pad), max(0, y1 - pad),
                    min(W, x2 + pad), min(H, y2 + pad))
@@ -190,9 +191,9 @@ def main():
         im = im.resize((im.width * 3, im.height * 3), Image.LANCZOS)
         crops.append((tag, im))
     qp_png = next((p for p in (
-        f"{QPOUT}/maps_qp_map_frame{VIS_FRAME:05d}.png",        # карта LLM
-        f"{QPOUT}/maps_yolo_qp_map_frame{VIS_FRAME:05d}.png",   # все объекты
-        f"{QPOUT}/qp_map_frame{VIS_FRAME:05d}.png")             # старый формат
+        f"{QPOUT}/maps_qp_map_frame{frame_no:05d}.png",        # карта LLM
+        f"{QPOUT}/maps_yolo_qp_map_frame{frame_no:05d}.png",   # все объекты
+        f"{QPOUT}/qp_map_frame{frame_no:05d}.png")             # старый формат
         if os.path.exists(p)), None)
     if qp_png is None:
         raise SystemExit("нет превью QP-карты в " + QPOUT)

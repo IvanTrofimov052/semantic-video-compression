@@ -12,13 +12,14 @@ import argparse
 import html
 from pathlib import Path
 
-from build_gallery import llm_card, size_chart
+from build_gallery import metrics_from_log, pipeline_stages
 
 VIDEOS = [
     ("original.mp4",       "ORIGINAL — исходник"),
     ("base_qp35.mp4",      "QP35 — равномерный базлайн"),
     ("yolo_all.mp4",       "YOLO — все объекты (conf ROI)"),
     ("semantic.mp4",       "LLM SEMANTIC — пофрейменный выбор"),
+    ("semantic_ds.mp4",    "SEMANTIC — DeepSeek V4.1 (всё через API)"),
     ("yolo_annotated.mp4", "Разметка YOLO — все детекции"),
     ("llm_annotated.mp4",  "Выбор LLM — зелёным выбранное"),
     ("compare.mp4",       "Склейка панелей"),
@@ -60,20 +61,8 @@ CSS = """
 """
 
 
-def metrics_block(d):
-    """Таблица 'режим / размер / PSNR' из лога прогона."""
-    log = d.parent / (d.name + ".log")
-    if not log.exists():
-        return ""
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    for i, ln in enumerate(lines):
-        if ln.startswith("режим"):
-            return ("<pre>" + html.escape("\n".join(lines[i:i + 12]).rstrip())
-                    + "</pre>")
-    return ""
-
-
-def section(d):
+def section_videos(d):
+    """Секция 'Видео': потоки + метрики."""
     cards = []
     for fn, cap in VIDEOS:
         p = d / fn
@@ -86,12 +75,24 @@ def section(d):
             f'<div class="cap">{cap}</div><div class="sz">{mb:.1f} MB</div></div>')
     if not cards:
         return ""
+    log = d / "metrics.log"
+    if not log.exists():
+        log = d.parent / (d.name + ".log")
+    links = []
+    for filename, label in (("frames.html", "Выбрать кадр"),
+                            ("gallery.html", "Галерея и журналы прогона")):
+        if (d / filename).exists():
+            href = html.escape(f"{d.name}/{filename}", quote=True)
+            links.append(f'<a href="{href}">{label}</a>')
     return (
-        f"<h2>{html.escape(d.name)}</h2>"
-        + llm_card(d)
-        + size_chart(d)
+        '<p>' + " · ".join(links) + '</p>'
         + '<div class="grid">' + "\n".join(cards) + "</div>"
-        + metrics_block(d))
+        + metrics_from_log(log))
+
+
+def section_breakdown(d):
+    """Секция 'Разбор': сцена LLM + YOLO-таблица + выбор + QP-политика."""
+    return pipeline_stages(d)
 
 
 def main():
@@ -104,30 +105,35 @@ def main():
 
     dirs = sorted((p for p in root.iterdir()
                    if p.is_dir() and (p / "base_qp35.mp4").exists()))
-    secs = [section(d) for d in dirs]
-    dirs = [d for d, s in zip(dirs, secs) if s]
-    secs = [s for s in secs if s]
-    n_videos = sum(s.count('<video') for s in secs)
+    # два вида вкладок на видео: «видео» и «разбор»
+    tabs = []
+    for d in dirs:
+        name = d.name.replace("_480x680", "")
+        v = section_videos(d)
+        b = section_breakdown(d)
+        if v:
+            tabs.append((f"{name} · видео", v))
+        if b:
+            tabs.append((f"{name} · разбор", b))
+    n_videos = sum(s.count('<video') for _, s in tabs)
 
-    names = [d.name.replace("_480x680", "") for d in dirs]
     buttons = "".join(
         f'<button class="tabbtn{" active" if i == 0 else ""}" '
         f'onclick="show({i})">{html.escape(n)}</button>'
-        for i, n in enumerate(names))
+        for i, (n, _) in enumerate(tabs))
     panes = "".join(
         f'<div class="tabpane" id="pane{i}"'
         + ('' if i == 0 else ' hidden') + f'>{s}</div>'
-        for i, s in enumerate(secs))
+        for i, (_, s) in enumerate(tabs))
 
     page = f"""<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8">
 <title>Семантическое сжатие видео — результаты</title>
 <style>{CSS}</style></head><body>
 <h1>Семантическое сжатие видео — все результаты на одном сайте</h1>
-<div class="sub">{len(secs)} видео (вкладки) · {n_videos} потоков ·
-Llama-3.2-1B (MLX): глобальная сцена по YOLO → пофрейменная разметка
-(FSM-маска, 100% ответов) · QP объектов по conf (confidence-based ROI) ·
-градиент |ΔQP|≤5 · фон QP45</div>
+<div class="sub">{len(tabs)} вкладок · {n_videos} потоков ·
+Локальная Llama (MLX) · пофрейменная разметка по описанию сцены (FSM-маска) ·
+QP по conf (confidence-based ROI) · градиент |ΔQP|≤5 · фон QP45</div>
 <div class="tabs">{buttons}</div>
 {panes}
 <script>
@@ -140,7 +146,8 @@ function show(i) {{
 </script>
 </body></html>"""
     out.write_text(page, encoding="utf-8")
-    print(f"сайт: {len(secs)} вкладок, {n_videos} потоков -> {out}")
+    print(f"сайт: {len(tabs)} вкладок, {n_videos} потоков -> {out}")
+    print(f"сайт: {len(tabs)} вкладок, {n_videos} потоков -> {out}")
 
 
 if __name__ == "__main__":

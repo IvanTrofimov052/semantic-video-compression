@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Просмотр кадров · {{TITLE}}</title>
+<style>
+:root {
+    color-scheme: dark;
+    font: 15px/1.5 system-ui, sans-serif;
+    background: #101318;
+    color: #eef1f6;
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1340px; padding: 28px clamp(16px, 4vw, 48px) 48px; }
+a { color: #91c6ff; }
+a:hover { text-decoration: none; }
+h1 { margin: 8px 0 2px; font-size: clamp(24px, 3vw, 36px); letter-spacing: -.025em; }
+.subtitle { margin: 0 0 20px; color: #a3adbd; overflow-wrap: anywhere; }
+h2 { margin: 0; font-size: 17px; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.panel { background: #191e27; border: 1px solid #303947; border-radius: 12px; padding: 16px; min-width: 0; }
+.inspector { display: grid; align-content: start; gap: 16px; min-width: 0; }
+.viewer { align-self: start; position: sticky; top: 16px; }
+.controls, .row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.row { justify-content: space-between; }
+.controls { margin-top: 12px; }
+.controls label, .row label { display: flex; align-items: center; gap: 8px; }
+button, select, input[type=number] {
+    color: inherit; background: #222b38; border: 1px solid #414f62;
+    border-radius: 7px; padding: 6px 9px; font: inherit; min-height: 38px;
+}
+button { cursor: pointer; }
+button:disabled { opacity: .4; cursor: default; }
+input[type=number] { width: 7ch; }
+input[type=range] { width: 100%; margin: 12px 0; accent-color: #91c6ff; }
+:focus-visible { outline: 2px solid #91c6ff; outline-offset: 3px; }
+.media { margin: 12px auto 0; background: #0c0f13; position: relative; overflow: hidden; border-radius: 8px; }
+.media video, .media canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.media video { object-fit: fill; }
+.media canvas { pointer-events: none; }
+.media.busy video, .media.busy canvas { visibility: hidden; }
+#media-status { display: grid; place-items: center; position: absolute; inset: 0; padding: 12px; text-align: center; }
+#media-status[hidden] { display: none; }
+.muted { color: #a3adbd; }
+.selected { color: #76e4aa; }
+figcaption, .footnote { color: #a3adbd; font-size: 13px; margin-top: 8px; }
+.numeric { font-variant-numeric: tabular-nums; }
+.table-wrap { overflow: auto; }
+table { width: 100%; border-collapse: collapse; margin-top: 8px; white-space: nowrap; }
+th, td { padding: 7px 8px; border-bottom: 1px solid #303947; text-align: left; }
+th { color: #b7c1d0; font-weight: 500; }
+td:last-child { white-space: normal; }
+details { margin-top: 8px; }
+summary { cursor: pointer; }
+pre { margin: 8px 0; border-radius: 7px; padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow: auto; background: #101318; }
+figure { margin: 0; }
+#qp-picture { display: block; width: min(100%, 360px); height: auto; image-rendering: pixelated; margin-top: 10px; border-radius: 6px; }
+.scale { display: flex; align-items: center; max-width: 360px; gap: 8px; margin-top: 8px; }
+.scale i { height: 8px; flex: 1; background: linear-gradient(90deg, #3b82f6, #f8ae55); border-radius: 8px; }
+@media (max-width: 860px) {
+    .layout { grid-template-columns: minmax(0, 1fr); }
+    .viewer { position: static; }
+}
+</style>
+</head>
+<body>
+<a href="gallery.html">← Галерея ролика</a>
+<h1>Просмотр кадров</h1>
+<p class="subtitle">{{TITLE}}</p>
+<div class="layout">
+    <section class="panel viewer" aria-label="Кадр видео">
+        <form id="navigation" class="row">
+            <label>Кадр <input id="frame" type="number" min="1" step="1" required></label>
+            <span id="position" class="muted numeric"></span>
+            <div class="row">
+                <button type="submit">Перейти</button>
+                <button id="prev" type="button" aria-label="Предыдущий кадр">←</button>
+                <button id="next" type="button" aria-label="Следующий кадр">→</button>
+            </div>
+        </form>
+        <input id="scrubber" type="range" min="1" step="1" aria-label="Номер кадра">
+        <div class="row">
+            <label>Поток <select id="stream"></select></label>
+            <label><input id="boxes" type="checkbox" checked> Боксы YOLO</label>
+        </div>
+        <figure>
+            <div id="media" class="media busy">
+                <video id="video" muted playsinline preload="auto" aria-label="Выбранный кадр"></video>
+                <canvas id="overlay" aria-hidden="true"></canvas>
+                <span id="media-status" role="status">Загрузка кадра…</span>
+            </div>
+            <figcaption class="footnote"><span class="selected">Зелёный</span> — объект выбран LLM. Голубой — остальные треки YOLO.</figcaption>
+        </figure>
+    </section>
+    <div class="inspector">
+        <section class="panel" aria-labelledby="yolo-title">
+            <div class="row"><h2 id="yolo-title">YOLO + ByteTrack</h2><span id="count" class="muted"></span></div>
+            <div id="objects" class="table-wrap">
+                <table class="numeric">
+                    <thead><tr><th>Трек</th><th>Класс</th><th>conf</th><th>bbox, px</th><th>LLM</th></tr></thead>
+                    <tbody id="rows"></tbody>
+                </table>
+            </div>
+            <p id="no-objects" class="muted" hidden>На этом кадре нет боксов с ID трека.</p>
+            <details id="tracks-json"><summary>Записи трекера в JSON</summary><pre id="tracks-output"></pre></details>
+        </section>
+        <section class="panel" aria-labelledby="llm-title">
+            <div class="row"><h2 id="llm-title">Выбор LLM</h2><span id="llm-model" class="muted" hidden></span></div>
+            <p id="selection" class="numeric"></p>
+            <p id="votes" class="muted numeric" hidden></p>
+            <p id="held" class="muted numeric" hidden></p>
+            <p id="vote-replay" class="footnote" hidden>Итог пересчитан по сохранённым голосам. Промпты и ответы показаны из исходного прогона.</p>
+            <p id="scene" class="muted" hidden></p>
+            <details id="batch" hidden>
+                <summary id="batch-label">Промпт и ответ батча</summary>
+                <p class="footnote">Батч обрабатывает несколько кадров. Сверху показаны только проверенные ID выбранного кадра.</p>
+                <label id="vote-control" hidden>Проход <select id="vote-run"></select></label>
+                <pre id="response"></pre>
+                <details><summary>Промпт, отправленный модели</summary><pre id="prompt"></pre></details>
+            </details>
+        </section>
+        <section class="panel" aria-labelledby="qp-title">
+            <div class="row">
+                <h2 id="qp-title">QP-карта</h2>
+                <select id="map" aria-label="Вариант QP-карты"></select>
+            </div>
+            <p id="qp-status" class="muted numeric"></p>
+            <figure id="qp-figure" hidden>
+                <canvas id="qp-picture" aria-label="QP по макроблокам 16 на 16 пикселей"></canvas>
+                <figcaption class="scale"><span>QP 0</span><i></i><span>QP 51</span></figcaption>
+                <figcaption id="block-info">Нажмите на блок, чтобы узнать его QP.</figcaption>
+            </figure>
+        </section>
+    </div>
+</div>
+<script id="data" type="application/json">{{DATA}}</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("data").textContent);
+const byId = id => document.getElementById(id);
+const video = byId("video");
+const overlay = byId("overlay");
+const frameInput = byId("frame");
+const scrubber = byId("scrubber");
+const streamInput = byId("stream");
+const mapInput = byId("map");
+const qpPicture = byId("qp-picture");
+const original = data.streams[0];
+const count = original.times.length;
+const batches = new Map(data.batches.flatMap(batch => batch.frames.map(frame => [frame, batch])));
+const voteInput = byId("vote-run");
+let displayedBatch;
+let frame = 1;
+let currentSource;
+let qpFrame;
+let redraw;
+
+overlay.width = data.width;
+overlay.height = data.height;
+byId("media").style.aspectRatio = `${data.width} / ${data.height}`;
+byId("media").style.maxWidth = `${Math.round(580 * data.width / data.height)}px`;
+frameInput.max = scrubber.max = count;
+
+for (const stream of data.streams) {
+    streamInput.add(new Option(stream.label, stream.id));
+}
+for (const map of data.maps) {
+    mapInput.add(new Option(map.label, map.id));
+}
+if (data.maps.some(map => map.id === "semantic")) {
+    mapInput.value = "semantic";
+}
+
+const scene = data.importance?.scene;
+byId("vote-replay").hidden = !data.importance?.replayed_votes;
+if (data.importance?.model) {
+    byId("llm-model").textContent = data.importance.model.split("/").at(-1);
+    byId("llm-model").hidden = false;
+}
+if (scene?.summary) {
+    byId("scene").textContent = [scene.scene_type, scene.summary].filter(Boolean).join(" · ");
+    byId("scene").hidden = false;
+}
+
+function trackRow(record, selected) {
+    const row = document.createElement("tr");
+    const values = [`#${record.id}`, record.class, record.conf.toFixed(3),
+        record.bbox.map(value => value.toFixed(1)).join(", "), selected ? "выбран" : "—"];
+    for (const value of values) {
+        row.insertCell().textContent = value;
+    }
+    row.classList.toggle("selected", selected);
+    return row;
+}
+
+function drawBoxes(records, selected) {
+    const ctx = overlay.getContext("2d");
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (!byId("boxes").checked) return;
+    const size = Math.max(12, Math.round(overlay.width / 38));
+    ctx.font = `600 ${size}px system-ui`;
+    ctx.textBaseline = "top";
+    ctx.lineWidth = Math.max(2, overlay.width / 320);
+    for (const record of records) {
+        const [left, top, right, bottom] = record.bbox;
+        const color = selected.has(record.id) ? "#76e4aa" : "#91c6ff";
+        ctx.strokeStyle = ctx.fillStyle = color;
+        ctx.strokeRect(left, top, right - left, bottom - top);
+        const label = `#${record.id} ${record.class} ${record.conf.toFixed(3)}`;
+        const height = size + 8;
+        const width = ctx.measureText(label).width + 8;
+        const x = Math.max(0, Math.min(left, overlay.width - width));
+        const y = top > height ? top - height : Math.max(0, top);
+        ctx.fillRect(x, y, width, height);
+        ctx.fillStyle = "#101318";
+        ctx.fillText(label, x + 4, y + 3);
+    }
+}
+
+function showFrameDetails() {
+    const records = data.tracks[frame] ?? [];
+    const selected = new Set(data.importance?.by_frame[frame] ?? []);
+    byId("rows").replaceChildren(...records.map(row => trackRow(row, selected.has(row.id))));
+    byId("count").textContent = `${records.length} боксов`;
+    byId("objects").hidden = records.length === 0;
+    byId("no-objects").hidden = records.length > 0;
+    byId("tracks-json").hidden = records.length === 0;
+    byId("tracks-output").textContent = records.map(record => JSON.stringify(record)).join("\n");
+    byId("selection").textContent = !data.importance ? "Разметка LLM для этого прогона отсутствует."
+        : selected.size ? "Выбранные ID — " + [...selected].map(id => `#${id}`).join(", ")
+        : "В этом кадре LLM не выбрала объекты.";
+    const batch = batches.get(frame);
+    byId("batch").hidden = !batch;
+    byId("votes").hidden = !batch?.voting;
+    const held = batch?.voting?.held_by_frame?.[frame] ?? [];
+    byId("held").hidden = held.length === 0;
+    byId("held").textContent = "Сохранён приоритет — " + held.map(id => `#${id}`).join(", ");
+    if (batch) {
+        const title = batch.runs.length > 1 ? "Промпты и ответы" : "Промпт и ответ";
+        byId("batch-label").textContent = `${title} · батч ${batch.frames[0]}–${batch.frames.at(-1)}`;
+        if (displayedBatch !== batch) {
+            voteInput.replaceChildren(...batch.runs.map((run, index) =>
+                new Option(`Проход ${run.number}`, index)));
+            byId("vote-control").hidden = batch.runs.length < 2;
+        }
+        displayedBatch = batch;
+        showVoteRun();
+        if (batch.voting) {
+            const {passes, minimum_votes, votes_by_frame} = batch.voting;
+            const scores = Object.entries(votes_by_frame[frame] ?? {}).sort((a, b) => b[1] - a[1]);
+            byId("votes").textContent = scores.length
+                ? "Голоса — " + scores.map(([id, votes]) => `#${id}: ${votes}/${passes}`).join(" · ")
+                    + ` · порог ${minimum_votes}`
+                : "В этом кадре ни один объект не получил голоса.";
+        }
+    }
+    drawBoxes(records, selected);
+}
+
+function showVoteRun() {
+    const run = displayedBatch.runs[Number(voteInput.value)];
+    byId("prompt").textContent = run.prompt ?? displayedBatch.prompt;
+    byId("response").textContent = run.response ?? "Ответ не записан.";
+}
+
+function showMap() {
+    const map = data.maps.find(item => item.id === mapInput.value);
+    mapInput.hidden = !map;
+    const available = map && frame <= map.frames;
+    byId("qp-figure").hidden = !available;
+    byId("block-info").textContent = "Нажмите на блок, чтобы узнать его QP.";
+    qpFrame = null;
+    if (!available) {
+        byId("qp-status").textContent = "QP-карта для кадра отсутствует.";
+        return;
+    }
+    map.bytes ??= atob(map.values);
+    const length = map.columns * map.rows;
+    const start = (frame - 1) * length;
+    qpFrame = map.bytes.slice(start, start + length);
+    qpPicture.width = map.columns;
+    qpPicture.height = map.rows;
+    const ctx = qpPicture.getContext("2d");
+    const picture = ctx.createImageData(map.columns, map.rows);
+    let min = 51, max = 0, total = 0;
+    for (let i = 0; i < length; i++) {
+        const qp = qpFrame.charCodeAt(i);
+        const t = qp / 51;
+        min = Math.min(min, qp);
+        max = Math.max(max, qp);
+        total += qp;
+        picture.data.set([59 + t * 189, 130 + t * 44, 246 - t * 161, 255], i * 4);
+    }
+    ctx.putImageData(picture, 0, 0);
+    byId("qp-status").textContent =
+        `${map.columns}×${map.rows} блоков · QP ${min}–${max} · среднее ${(total / length).toFixed(1)}`;
+}
+
+function mediaStatus(message) {
+    byId("media").classList.toggle("busy", Boolean(message));
+    byId("media-status").textContent = message;
+    byId("media-status").hidden = !message;
+}
+
+function seekFrame() {
+    const stream = data.streams.find(item => item.id === streamInput.value);
+    const time = stream.times[frame - 1];
+    if (time === undefined) {
+        mediaStatus("В этом потоке нет выбранного кадра.");
+        return;
+    }
+    if (currentSource !== stream.file) {
+        currentSource = stream.file;
+        mediaStatus("Загрузка кадра…");
+        video.src = stream.file;
+        return;
+    }
+    if (video.readyState === 0) return;
+    const next = stream.times[frame] ?? time + (time - (stream.times[frame - 2] ?? time - 1 / 30));
+    const target = Math.max(0, Math.min((time + next) / 2, video.duration - 0.001));
+    if (Math.abs(video.currentTime - target) > 0.0005) {
+        mediaStatus("Загрузка кадра…");
+        video.currentTime = target;
+    } else if (!video.seeking && video.readyState >= 2) {
+        mediaStatus("");
+    }
+}
+
+function showFrame(value) {
+    if (!Number.isFinite(value)) return;
+    frame = Math.min(count, Math.max(1, Math.trunc(value)));
+    frameInput.value = scrubber.value = frame;
+    byId("prev").disabled = frame === 1;
+    byId("next").disabled = frame === count;
+    const time = original.times[frame - 1];
+    byId("position").textContent = `из ${count} · ${time.toFixed(3)} с`;
+    cancelAnimationFrame(redraw);
+    redraw = requestAnimationFrame(() => {
+        showFrameDetails();
+        showMap();
+        seekFrame();
+    });
+}
+
+byId("navigation").addEventListener("submit", event => {
+    event.preventDefault();
+    showFrame(frameInput.valueAsNumber);
+});
+frameInput.addEventListener("change", () => showFrame(frameInput.valueAsNumber));
+scrubber.addEventListener("input", () => showFrame(scrubber.valueAsNumber));
+byId("prev").addEventListener("click", () => showFrame(frame - 1));
+byId("next").addEventListener("click", () => showFrame(frame + 1));
+streamInput.addEventListener("change", () => {
+    if (data.maps.some(map => map.id === streamInput.value)) {
+        mapInput.value = streamInput.value;
+        showMap();
+    }
+    seekFrame();
+});
+mapInput.addEventListener("change", showMap);
+voteInput.addEventListener("change", showVoteRun);
+byId("boxes").addEventListener("change", showFrameDetails);
+video.addEventListener("loadedmetadata", seekFrame);
+video.addEventListener("loadeddata", seekFrame);
+video.addEventListener("seeked", seekFrame);
+video.addEventListener("error", () => mediaStatus("Браузер не смог открыть видео этого потока."));
+qpPicture.addEventListener("click", event => {
+    if (!qpFrame) return;
+    const bounds = qpPicture.getBoundingClientRect();
+    const x = Math.min(qpPicture.width - 1, Math.floor((event.clientX - bounds.left) * qpPicture.width / bounds.width));
+    const y = Math.min(qpPicture.height - 1, Math.floor((event.clientY - bounds.top) * qpPicture.height / bounds.height));
+    byId("block-info").textContent = `Блок (${x}, ${y}) · QP ${qpFrame.charCodeAt(y * qpPicture.width + x)}`;
+});
+showFrame(1);
+</script>
+</body>
+</html>

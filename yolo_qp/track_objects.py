@@ -65,9 +65,10 @@ def main() -> int:
     print(f"Модель: {MODEL_NAME}, трекер: {TRACKER}, imgsz={IMGSZ}, "
           f"conf={CONF}, device={DEVICE}")
 
+    device = DEVICE
     try:
         model = YOLO(MODEL_NAME)
-        model.to(DEVICE)
+        model.to(device)
     except Exception as e:  # noqa: BLE001
         print(f"Устройство {DEVICE} не сработало ({e}); переключаюсь на CPU",
               file=sys.stderr)
@@ -85,6 +86,10 @@ def main() -> int:
 
     n_done = 0
     n_frames_with_ids = 0
+    n_boxes = 0
+    n_tracked_boxes = 0
+    samples = []
+    save_annotations = os.environ.get("TRACK_SAVE", "1") != "0"
     with TRACKS_JSONL.open("w", encoding="utf-8") as fout:
         for src_path in frame_paths:
             frame_no = int(src_path.stem.split("_")[1])
@@ -96,14 +101,14 @@ def main() -> int:
                 tracker=TRACKER,
                 imgsz=IMGSZ,
                 conf=CONF,
-                device=DEVICE,
+                device=device,
                 verbose=False,
             )[0]
 
             # На подписях в res.plot() автоматически появится id объекта.
             # TRACK_SAVE=0 -- не писать аннотированные кадры (~70 KB/кадр:
             # на длинных видео это сотни MB диска; карты/треки не зависят)
-            if os.environ.get("TRACK_SAVE", "1") != "0":
+            if save_annotations:
                 annotated = res.plot()
                 if not cv2.imwrite(str(DST_DIR / src_path.name), annotated):
                     print(f"ERROR: не записался {DST_DIR / src_path.name}",
@@ -112,6 +117,7 @@ def main() -> int:
 
             boxes = res.boxes
             names = res.names
+            n_boxes += len(boxes)
             if boxes.id is not None:
                 n_frames_with_ids += 1
                 for tid, cls_id, conf, xyxy in zip(
@@ -125,9 +131,13 @@ def main() -> int:
                         "conf": round(float(conf), 3),
                         "bbox": [round(float(v), 1) for v in xyxy],
                     }
-                    fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    tracks[int(tid)]["class"] = cls_name
-                    tracks[int(tid)]["frames"].append(frame_no)
+                    line = json.dumps(rec, ensure_ascii=False)
+                    fout.write(line + "\n")
+                    n_tracked_boxes += 1
+                    if len(samples) < 3:
+                        samples.append(line)
+                    tracks[rec["id"]]["class"] = cls_name
+                    tracks[rec["id"]]["frames"].append(frame_no)
 
             n_done += 1
             rss_mb = proc.memory_info().rss / 2**20
@@ -147,6 +157,11 @@ def main() -> int:
     print(f"\nГотово: {n_done} кадров за {dt:.1f}s ({n_done / dt:.1f} fps)")
     print(f"Кадров с активными треками: {n_frames_with_ids}")
     print(f"Уникальных объектов (треков): {len(tracks)}")
+    print(f"YOLO.track вернул {n_boxes} боксов, "
+          f"из них {n_tracked_boxes} с ID записаны в {TRACKS_JSONL}")
+    if samples:
+        print("Первые записи трекера (bbox в пикселях, xyxy)")
+        print("\n".join(samples))
     print(f"Пиковое потребление RAM процессом: {peak_rss_mb:.0f} MB")
 
     # Примеры "связей": самые долгоживущие треки

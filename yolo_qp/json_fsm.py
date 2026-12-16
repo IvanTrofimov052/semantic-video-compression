@@ -25,11 +25,8 @@ Constrained decoding: LLM может выдать только валидный 
 """
 from collections import defaultdict
 
-import mlx.core as mx
-import numpy as np
-
 # фазы внутри шага
-LIT, DONE, COMMA, STR, EXPECT = 0, 1, 2, 3, 4
+LIT, ARR_START, COMMA, STR, EXPECT = 0, 1, 2, 3, 4
 
 # ------------------------------------------------------------- токены ----
 
@@ -115,8 +112,9 @@ class FsmCore:
 
     Состояние -- (si, фаза, счётчик, смещение):
       литерал:  (si, LIT, off, 0)
-      массив:   (si, DONE, k, 0) -- k id готовы; ']' или (k<max) ','
-                (si, COMMA, k, 0) / (si, 10+j, k, off) -- внутри id #j
+      массив:   (si, ARR_START/COMMA, used, 0) -- нужен новый id
+                (si, 10+j, used, off) -- считан префикс длины off, как у id #j
+                used -- множество уже законченных id текущего кадра
       строка:   (si, STR, 0, 0)   -- любой текст до '"'
       enum:     (si, EXPECT, 0, 0) -- ожидание первой буквы метки
                 (si, 10+j, 0, off) -- внутри метки #j
@@ -135,6 +133,7 @@ class FsmCore:
         self.idx1 = _IDX1_CACHE[k]
         self.digit_ids = _DIGIT_CACHE[k]
         self.close_ids = _CLOSE_CACHE[k]
+        self.comma_ids = [i for _, i in self.idx1.get(",", ())]
         eos = getattr(tokenizer, "eos_token_ids", None)
         if not eos:
             e = getattr(tokenizer, "eos_token_id", None)
@@ -149,7 +148,7 @@ class FsmCore:
             return (si, LIT, 0, 0)          # финал
         kind = self.steps[si][0]
         if kind == "arr":
-            return (si, DONE, 0, 0)
+            return (si, ARR_START, frozenset(), 0)
         if kind == "str":
             return (si, STR, 0, 0)
         if kind == "enum":
@@ -199,35 +198,29 @@ class FsmCore:
                 return None
             return None
 
-        # массив
+        # Префикс может быть и целым ID, и началом более длинного ID.
         cands = payload
-        if phase == DONE:
+        used = c
+        if phase == ARR_START and ch == "]":
+            return self._enter(si + 1)
+        if phase in (ARR_START, COMMA):
+            if len(used) >= self.max_obj:
+                return None
+            prefix = ""
+        else:
+            prefix = cands[phase - 10][:d]
             if ch == "]":
-                return self._enter(si + 1)
-            if 0 < c < self.max_obj and ch == ",":
-                return (si, COMMA, c, 0)
-            if c == 0:                       # пустой массив: первый id
-                for j, cand in enumerate(cands):
-                    if cand and ch == cand[0]:
-                        if len(cand) == 1:
-                            return (si, DONE, 1, 0)
-                        return (si, 10 + j, 1, 1)
-            return None                      # id без запятой -- невалиден
-        if phase == COMMA:                   # после запятой -- только id
-            for j, cand in enumerate(cands):
-                if cand and ch == cand[0]:
-                    if len(cand) == 1:
-                        return (si, DONE, c + 1, 0)
-                    return (si, 10 + j, c + 1, 1)
-            return None
-        if phase >= 10:                      # внутри id #j
-            j = phase - 10
-            cand = cands[j]
-            if d < len(cand) and ch == cand[d]:
-                if d + 1 < len(cand):
-                    return (si, phase, c, d + 1)
-                return (si, DONE, c, 0)      # id завершён
-            return None
+                return self._enter(si + 1) if prefix in cands and prefix not in used else None
+            if ch == ",":
+                if prefix in cands and prefix not in used:
+                    used = used | {prefix}
+                    if len(used) < min(self.max_obj, len(cands)):
+                        return (si, COMMA, used, 0)
+                return None
+        prefix += ch
+        for j, candidate in enumerate(cands):
+            if candidate not in used and candidate.startswith(prefix):
+                return (si, 10 + j, used, len(prefix))
         return None
 
     def _walk(self, state, s):
@@ -282,10 +275,12 @@ class FsmCore:
                 if s and self._walk(state, s) is not None:
                     res.append(i)
             return res
-        # массив: цифры/запятые, в DONE дополнительно "]"
+        # Внутри ID допустимы продолжение числа и разделитель после целого ID.
         cand_ids = self.digit_ids
-        if phase == DONE:
-            cand_ids = self.digit_ids + self.close_ids
+        if phase == ARR_START:
+            cand_ids = cand_ids + self.close_ids
+        elif phase >= 10:
+            cand_ids = cand_ids + self.comma_ids + self.close_ids
         res = []
         for i in cand_ids:
             s = self.dec[i]
@@ -296,6 +291,9 @@ class FsmCore:
     def mask_vec(self, state):
         m = self._mask_cache.get(state)
         if m is None:
+            import mlx.core as mx
+            import numpy as np
+
             allowed = set(self.allowed(state))
             buf = bytearray(self.n)
             for i in allowed:

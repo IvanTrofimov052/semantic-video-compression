@@ -1,145 +1,197 @@
 #!/bin/bash
-# Полный пайплайн семантического сжатия:
-#   видео -> кадры -> YOLO+трекинг -> LLM (важные объекты по кадрам) -> QP-карты -> x264 -> mp4
-#
-# Запуск из yolo_qp:  bash encode_semantic.sh [data/видео.mp4] [каталог_результатов]
-#   без аргумента берётся самый свежий .mp4 из data/
-#   каталог результатов: 2-й аргумент, env QPOUT или по умолчанию out/qp
-# Кодирование -- в нативном разрешении исходника (без кропа и масштаба).
-# Требует: venv с ultralytics, qp_map_lab и x264-qpmap (родительская папка)
-set -e
+# Запуск из yolo_qp: bash encode_semantic.sh [видео.mp4] [каталог_результатов]
+set -eE -o pipefail
+export PYTHONUNBUFFERED=1
 
 FPS=24
-QPOUT="${2:-${QPOUT:-out/qp}}"   # куда сохранять: аргумент | env QPOUT | out/qp
-ENC="../qp_map_lab/c/x264_qpmap_perframe"        # энкодер с покадровыми QP-картами
+QPOUT="${2:-${QPOUT:-out/qp}}"
+ENC="../qp_map_lab/c/x264_qpmap_perframe"
+SRC="${1:-$(ls -t data/*.mp4 2>/dev/null | sed -n '1p' || true)}"
+[ -f "$SRC" ] || { echo "нет исходника: $SRC" >&2; exit 1; }
 
-SRC="${1:-$(ls -t data/*.mp4 2>/dev/null | head -1)}"
-[ -f "$SRC" ] || { echo "нет исходника: $SRC"; exit 1; }
+TRACKS="$QPOUT/tracks.jsonl"
+IMPORTANCE="$QPOUT/importance.json"
+RUN_LOG="$QPOUT/pipeline.log"
+METRICS_LOG="$QPOUT/metrics.log"
+LLM_TRACE="$QPOUT/llm_trace.jsonl"
 
-# --- параметры источника: нативное разрешение W x H, число кадров ---
-read -r W H < <(ffprobe -v error -select_streams v:0 \
-    -show_entries stream=width,height -of csv=p=0 "$SRC" | tr ',' ' ')
-FRAMES=$(ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames \
-    -of csv=p=0 "$SRC")
-if [ -z "$FRAMES" ] || [ "$FRAMES" = "N/A" ]; then
-    FRAMES=$(ffprobe -v error -select_streams v:0 -count_packets \
-        -show_entries stream=nb_read_packets -of csv=p=0 "$SRC")
-fi
-echo "исходник: $SRC (нативное ${W}x${H}, кадров $FRAMES)"
-echo "результаты: $QPOUT"
-
-# --- чистим артефакты прошлых прогонов (иначе докатка подхватит чужие кадры) ---
-rm -rf out/frames_annotated out/frames_tracked "$QPOUT"
-rm -f data/tracks.jsonl data/frames/frame_*.jpg out/*.mp4
-mkdir -p data/frames "$QPOUT" out
-
-# --- 1) кадры JPEG в нативном разрешении ---
-ffmpeg -y -loglevel error -i "$SRC" -q:v 2 data/frames/frame_%05d.jpg
-
-# --- 2) YOLO + ByteTrack: боксы с устойчивыми id -> data/tracks.jsonl ---
-./venv/bin/python track_objects.py
-cp data/tracks.jsonl "$QPOUT/tracks.jsonl"   # треки -- к результатам
-
-# --- 3) видео-выходы: исходник (нативное разрешение) + трекинг ---
-ffmpeg -y -loglevel error -i "$SRC" -c:v libx264 -preset medium \
-    -crf 20 -pix_fmt yuv420p -movflags +faststart out/source_${W}x${H}.mp4
-if compgen -G "out/frames_tracked/frame_*.jpg" > /dev/null; then
-    ffmpeg -y -loglevel error -framerate $FPS -i out/frames_tracked/frame_%05d.jpg \
-        -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p -movflags +faststart \
-        out/tracked_${W}x${H}.mp4
-fi
-
-# --- 4) локальная LLM (MLX): (1) глобальный разбор YOLO всех кадров ->
-#     «что за видео»; (2) пофрейменная разметка важных объектов ->
-#     data/importance.json. LLM_SELECT=0 -- этап выключить (все объекты
-#     важны); MLX_PY -- путь к venv с mlx-lm ---
-IMPARGS=""; SEM_LABEL="uniform"
-if [ "${LLM_SELECT:-1}" = "1" ]; then
-    MLX_PY="${MLX_PY:-../test_local_llm/.venv/bin/python}"
-    [ -x "$MLX_PY" ] || { echo "нет MLX-окружения: $MLX_PY (LLM_SELECT=0 отключает этап)"; exit 1; }
-    "$MLX_PY" llm_perframe.py --w "$W" --h "$H" --out data/importance.json
-    cp data/importance.json "$QPOUT/importance.json"   # выбор LLM -- к результатам
-    IMPARGS="--importance data/importance.json"
-    SEM_LABEL="LLM-select"
-fi
-
-# --- 4c) видео выбора LLM: на исходные кадры серым -- все боксы YOLO,
-#     зелёным -- выбранные моделью объекты ---
-if [ -n "$IMPARGS" ]; then
-    python3 make_llm_overlay.py --w "$W" --h "$H" --fps $FPS \
-        --tracks data/tracks.jsonl --importance data/importance.json \
-        --out "$QPOUT/llm_annotated.mp4"
-fi
-
-# --- 5) QP-карты: (а) все объекты YOLO -- confidence-based ROI (QP
-#     линейно от 27 при conf>=0.9 до 35 при conf=пороге трекера), вокруг
-#     объектов градиент: соседние блоки отличаются по QP не более чем
-#     на 5 (--max-step), объекты не размываются; (б) выбор LLM -- те же
-#     QP по conf, но только важные треки ---
-python3 make_yolo_qp_maps.py --bg 45 --obj 27 --obj-soft 35 --max-step 5 \
-    --smooth 0.4 --w "$W" --h "$H" --out "$QPOUT/maps_yolo.bin"
-NAMES=(yolo_all); MAPS=("$QPOUT/maps_yolo.bin")
-if [ -n "$IMPARGS" ]; then
-    python3 make_yolo_qp_maps.py --bg 45 --obj 27 --obj-soft 35 --max-step 5 \
-        --smooth 0.4 $IMPARGS --w "$W" --h "$H" --out "$QPOUT/maps.bin"
-    NAMES+=(semantic); MAPS+=("$QPOUT/maps.bin")
-fi
-
-# --- 6) кодирование: YUV идёт ПАЙПОМ из ffmpeg (файл не пишем -- для
-#     длинных видео это гигабайды). Базлайн QP35 и семантическое. ---
-ffmpeg -loglevel error -i "$SRC" -pix_fmt yuv420p -f rawvideo - |
-    "$ENC" - $W $H "$FRAMES" 35 none "$QPOUT/base_qp35.264" $FPS
-for i in "${!NAMES[@]}"; do
-    ffmpeg -loglevel error -i "$SRC" -pix_fmt yuv420p -f rawvideo - |
-        "$ENC" - $W $H "$FRAMES" 35 "${MAPS[$i]}" "$QPOUT/${NAMES[$i]}.264" $FPS
-done
-
-# --- 7) mp4 для просмотра: НЕ remux, а перекод crf18.
-#     Ремукс элементарного потока дёргается в QuickTime, а перекод
-#     (визуально прозрачный) всегда играет плавно. .264 остаются
-#     исходными "честными" потоками для метрик. ---
-for s in base_qp35 "${NAMES[@]}"; do
-    ffmpeg -y -loglevel error -i "$QPOUT/$s.264" -r $FPS \
-        -c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p \
-        -movflags +faststart "$QPOUT/$s.mp4"
-done
-
-# --- 7b) склейка для просмотра: оригинал | QP35 | YOLO | LLM | кадры.
-#     Исходник ретаймится на $FPS (кадры у всех потоков общие); подписи --
-#     PNG-плашки из assets/ (drawtext в ffmpeg нет) ---
-CIN=(); CHAINS=(); LINKS=""; I=0
-add_panel() {   # $1 = mp4-панель, $2 = плашка
-    CIN+=(-i "$1" -i "$2")
-    CHAINS+=("[$I:v][$((I+1)):v]overlay=8:8[p$I]")
-    LINKS="$LINKS[p$I]"
-    I=$((I+2))
+mkdir -p "$QPOUT"
+start_stage() {
+    stage="$1"
+    stage_started=$SECONDS
+    printf '\n[%s] Начало\n' "$stage"
 }
-CIN+=(-i "$SRC" -i assets/label_original.png)
-CHAINS+=("[0:v]setpts=N/${FPS}/TB[o];[o][1:v]overlay=8:8[p0]")
-LINKS="[p0]"; I=2
-add_panel "$QPOUT/base_qp35.mp4" assets/label_qp35.png
-add_panel "$QPOUT/yolo_all.mp4"  assets/label_yolo.png
-if [ -n "$IMPARGS" ]; then
-    add_panel "$QPOUT/semantic.mp4" assets/label_llm.png
-fi
-GRAPH="$(IFS=';'; echo "${CHAINS[*]}")"
-ffmpeg -y -loglevel error "${CIN[@]}" \
-    -filter_complex "${GRAPH};${LINKS}hstack=inputs=${#CHAINS[@]}" \
-    -r $FPS -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p \
-    -movflags +faststart "$QPOUT/compare.mp4"
 
-# --- 7c) HTML-галерея: исходник + все потоки + разметки YOLO/LLM ---
-cp "$SRC" "$QPOUT/original.mp4"
-if [ -f "out/tracked_${W}x${H}.mp4" ]; then
-    cp "out/tracked_${W}x${H}.mp4" "$QPOUT/yolo_annotated.mp4"
-fi
-GLOG=""
-if [ -n "${LOG:-}" ] && [ -f "$LOG" ]; then GLOG="--log $LOG"; fi
-python3 build_gallery.py --dir "$QPOUT" $GLOG
+finish_stage() {
+    printf '[%s] Готово за %s с\n' "$stage" "$((SECONDS - stage_started))"
+    printf '  %s\n' "$@"
+}
 
-# --- 8) метрики: PSNR общий / объекты / фон (эталон тоже пайпом) ---
-SRC_PATH="$SRC" QPOUT="$QPOUT" W="$W" H="$H" SEM_LABEL="$SEM_LABEL" \
-    ./venv/bin/python compare_semantic.py
+encode_h264() {
+    local output="$1" map="$2"
+    echo "Вход x264 — $SRC (YUV420p через pipe), карта — $map"
+    ffmpeg -loglevel error -i "$SRC" -map 0:v:0 -fps_mode passthrough \
+        -pix_fmt yuv420p -f rawvideo - |
+        "$ENC" - "$W" "$H" "$FRAMES" 35 "$map" "$output" "$FPS"
+}
 
-echo
-echo "готово: потоки [${NAMES[*]} + base_qp35] в $QPOUT (mp4 для просмотра там же)"
+export_mp4() {
+    local input="$1" output="$2" crf="$3"
+    shift 3
+    ffmpeg -y -loglevel error "$@" -i "$input" -c:v libx264 -preset medium \
+        -crf "$crf" -pix_fmt yuv420p -movflags +faststart "$output"
+}
+
+build_comparison() {
+    local inputs=(-i "$SRC" -i assets/label_original.png)
+    local filters=("[0:v]setpts=N/${FPS}/TB[o];[o][1:v]overlay=8:8[p0]")
+    local links="[p0]"
+    local streams=(base_qp35 yolo_all)
+    local labels=(qp35 yolo)
+    if [ "$SEM_LABEL" = "LLM-select" ]; then
+        streams+=(semantic)
+        labels+=(llm)
+    fi
+
+    local i video_input label_input graph
+    for i in "${!streams[@]}"; do
+        video_input=$((2 * i + 2))
+        label_input=$((video_input + 1))
+        inputs+=(-i "$QPOUT/${streams[$i]}.mp4" -i "assets/label_${labels[$i]}.png")
+        filters+=("[$video_input:v][$label_input:v]overlay=8:8[p$video_input]")
+        links+="[p$video_input]"
+    done
+    graph="$(IFS=';'; echo "${filters[*]}")"
+    ffmpeg -y -loglevel error "${inputs[@]}" \
+        -filter_complex "${graph};${links}hstack=inputs=${#filters[@]}" \
+        -r "$FPS" -c:v libx264 -preset medium -crf 20 -pix_fmt yuv420p \
+        -movflags +faststart "$QPOUT/compare.mp4"
+}
+
+main() {
+    stage="Подготовка"
+    trap 'status=$?; printf "\n[%s] Ошибка на строке %s (код %s)\n" "$stage" "$LINENO" "$status" >&2; exit "$status"' ERR
+
+    start_stage "Извлечение кадров"
+    geometry=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=width,height -of csv=p=0 "$SRC")
+    IFS=, read -r W H <<< "$geometry"
+    [[ "$W" =~ ^[0-9]+$ && "$H" =~ ^[0-9]+$ ]] || {
+        echo "Не удалось определить разрешение видео: $SRC" >&2
+        exit 1
+    }
+
+    # Удаляем результаты предыдущего прогона, которые могут попасть в новый отчёт.
+    rm -rf out/frames_annotated out/frames_tracked
+    rm -f data/tracks.jsonl data/frames/frame_*.jpg \
+        "out/source_${W}x${H}.mp4" "out/tracked_${W}x${H}.mp4"
+    if [ "${LLM_SELECT:-1}" != "1" ] ||
+        [ ! "$IMPORTANCE" -ef "${LLM_SCENE_JSON:-}" ]; then
+        rm -f "$IMPORTANCE"
+    fi
+    rm -f "$LLM_TRACE" "$QPOUT"/{semantic,semantic_ds}.{264,mp4} \
+        "$QPOUT"/{importance_ds.json,llm_ds_trace.jsonl,yolo_annotated.mp4,llm_annotated.mp4,gallery.html,frames.html,compare_strip.png} \
+        "$QPOUT"/{maps,maps_yolo,maps_ds}{.bin,_objmask.bin,_qp_map_frame*.png} \
+        "$QPOUT"/_vis_*.png
+    mkdir -p data/frames out
+
+    ffmpeg -y -loglevel error -i "$SRC" -map 0:v:0 -fps_mode passthrough \
+        -q:v 2 data/frames/frame_%05d.jpg
+    shopt -s nullglob
+    frames=(data/frames/frame_*.jpg)
+    shopt -u nullglob
+    FRAMES=${#frames[@]}
+    [ "$FRAMES" -gt 0 ] || { echo "Видео не содержит кадров: $SRC" >&2; exit 1; }
+    unset frames
+    finish_stage "Вход — $SRC (${W}×${H})" "Выход — $FRAMES JPEG в data/frames/"
+
+    start_stage "YOLO и ByteTrack"
+    echo "Вход модели — $FRAMES JPEG из data/frames/"
+    ./venv/bin/python track_objects.py
+    cp data/tracks.jsonl "$TRACKS"
+    finish_stage "Выход — $TRACKS (JSONL, одна запись на бокс с ID трека)"
+
+    start_stage "LLM"
+    SEM_LABEL="uniform"
+    if [ "${LLM_SELECT:-1}" = "1" ]; then
+        MLX_PY="${MLX_PY:-../test_local_llm/.venv/bin/python}"
+        [ -x "$MLX_PY" ] || { echo "нет MLX-окружения: $MLX_PY" >&2; exit 1; }
+        llm_options=(--w "$W" --h "$H" --frames "$FRAMES"
+            --tracks "$TRACKS" --out "$IMPORTANCE" --trace "$LLM_TRACE")
+        if [ -n "${LLM_SCENE_JSON:-}" ]; then
+            llm_options+=(--scene-json "$LLM_SCENE_JSON")
+        fi
+        if [ -n "${LLM_MODEL:-}" ]; then
+            llm_options+=(--model "$LLM_MODEL")
+        fi
+        "$MLX_PY" llm_perframe.py "${llm_options[@]}"
+        cp "$IMPORTANCE" data/importance.json
+        SEM_LABEL="LLM-select"
+        finish_stage "Вход — $TRACKS и описание сцены для локальной разметки" \
+            "Выход — $IMPORTANCE (выбранные ID по кадрам)" \
+            "Полные промпты, ответы и результаты проверки — $LLM_TRACE"
+    else
+        finish_stage "LLM_SELECT=0, в QP-карту попадут все треки YOLO"
+    fi
+
+    start_stage "QP-карты"
+    map_options=(--bg 45 --obj 27 --obj-soft 35 --max-step 5 --smooth 0.4
+        --w "$W" --h "$H" --frames "$FRAMES" --tracks "$TRACKS")
+    streams=(base_qp35 yolo_all)
+    maps=(none "$QPOUT/maps_yolo.bin")
+    ./venv/bin/python make_yolo_qp_maps.py "${map_options[@]}" --out "${maps[1]}"
+    if [ "$SEM_LABEL" = "LLM-select" ]; then
+        streams+=(semantic)
+        maps+=("$QPOUT/maps.bin")
+        ./venv/bin/python make_yolo_qp_maps.py "${map_options[@]}" \
+            --importance "$IMPORTANCE" --out "${maps[2]}"
+    fi
+    finish_stage "Карты QP для x264 и маски для PSNR сохранены в $QPOUT"
+
+    start_stage "Кодирование H.264"
+    outputs=()
+    for i in "${!streams[@]}"; do
+        output="$QPOUT/${streams[$i]}.264"
+        encode_h264 "$output" "${maps[$i]}"
+        outputs+=("Выход — $output ($(wc -c < "$output" | tr -d ' ') байт)")
+    done
+    finish_stage "${outputs[@]}"
+
+    start_stage "Метрики PSNR"
+    echo "Вход — $SRC, потоки H.264 и маска $QPOUT/maps_yolo_objmask.bin"
+    SRC_PATH="$SRC" QPOUT="$QPOUT" W="$W" H="$H" SEM_LABEL="$SEM_LABEL" \
+        ./venv/bin/python compare_semantic.py | tee "$METRICS_LOG"
+    finish_stage "Отчёт по размеру и PSNR — $METRICS_LOG" \
+        "Сравнение одного кадра — $QPOUT/compare_strip.png"
+
+    start_stage "Видео для просмотра"
+    export_mp4 "$SRC" "out/source_${W}x${H}.mp4" 20
+    if compgen -G "out/frames_tracked/frame_*.jpg" > /dev/null; then
+        export_mp4 out/frames_tracked/frame_%05d.jpg "out/tracked_${W}x${H}.mp4" 20 \
+            -framerate "$FPS"
+        cp "out/tracked_${W}x${H}.mp4" "$QPOUT/yolo_annotated.mp4"
+        echo "Выход — $QPOUT/yolo_annotated.mp4"
+    fi
+    if [ "$SEM_LABEL" = "LLM-select" ]; then
+        ./venv/bin/python make_llm_overlay.py --w "$W" --h "$H" --fps "$FPS" \
+            --tracks "$TRACKS" --importance "$IMPORTANCE" --out "$QPOUT/llm_annotated.mp4"
+    fi
+    for stream in "${streams[@]}"; do
+        export_mp4 "$QPOUT/$stream.264" "$QPOUT/$stream.mp4" 18 -r "$FPS"
+        echo "Выход — $QPOUT/$stream.mp4 (из $stream.264)"
+    done
+    build_comparison
+    cp "$SRC" "$QPOUT/original.mp4"
+    finish_stage "Выход — $QPOUT/compare.mp4 и $QPOUT/original.mp4"
+
+    start_stage "HTML-галерея"
+    gallery_log="$METRICS_LOG"
+    if [ -n "${LOG:-}" ] && [ -f "$LOG" ]; then
+        gallery_log="$LOG"
+    fi
+    ./venv/bin/python build_gallery.py --dir "$QPOUT" --log "$gallery_log"
+    finish_stage "Вход — видео, треки и отчёт $gallery_log" "Выход — $QPOUT/gallery.html"
+    printf '\nЖурнал прогона — %s\n' "$RUN_LOG"
+}
+
+main 2>&1 | tee "$RUN_LOG"

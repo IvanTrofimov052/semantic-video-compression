@@ -27,9 +27,6 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from mlx_lm import load, stream_generate
-from mlx_lm.sample_utils import make_sampler
-
 MODEL = "mlx-community/Llama-3.2-1B-Instruct-4bit"
 SYSTEM = (
     "You are a video analysis engine. Always respond with a single valid "
@@ -126,6 +123,9 @@ def extract_json(text, prefer="object"):
 
 
 def generate(model, tokenizer, messages, max_tokens, temp=0.0):
+    from mlx_lm import stream_generate
+    from mlx_lm.sample_utils import make_sampler
+
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True)
     sampler = make_sampler(temp=temp, top_p=0.9) if temp > 0 else None
@@ -229,6 +229,8 @@ def main():
 
     t0 = time.perf_counter()
     print(f"модель: {a.model}")
+    from mlx_lm import load
+
     model, tokenizer = load(a.model)
     print(f"[загружена за {time.perf_counter() - t0:.1f} с]")
 
